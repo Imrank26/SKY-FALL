@@ -10,6 +10,7 @@ newest frame, held modifiers and confirmed commands.
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import sys
 import time
@@ -98,6 +99,17 @@ ADOPT_NEVER = frozenset(
     }
 )
 RETARGET_POLL_S = 0.05
+# Turns in a row whose every line was refused before a run stops as stuck
+# (public #1226): a refused line never reaches the client, so the screen
+# cannot change and more turns only repeat the refusal.
+REFUSED_TURNS_LIMIT = 3
+REFUSED_STUCK = "every line was refused"
+# Told after an app opened in Background mode (the client said `open: app`).
+BACKGROUND_OPENED = (
+    "{line} ran. In Background mode the app opens but stays behind the window in front, so the screenshot "
+    "may still show another app in front: that is expected. Keys and typing now go to it. Do not open it "
+    "again to bring it forward; carry on with the task, or write done if opening it was the task."
+)
 
 # Roles that keep keyboard focus once clicked or pressed (Return there
 # submits the field's form or does nothing; it presses no button).
@@ -170,6 +182,8 @@ class BrainConfig:
     dry_run: bool = True
     verify_done: bool = True
     done_threshold: float = 0.5  # step_done below this: keep going, or report unverified
+    uncertain_from: float | None = None  # stop without replay in the uncertain band
+    verification_timeout_s: float = 8.0
     # After a turn that acted but did not say done, ask step_done about the
     # whole task while the next planner turn starts; at or above this the task
     # ends verified and that turn's commands never run. None disables it.
@@ -391,6 +405,10 @@ class Brain:
         front_app: FrontApp | None = None,
         frames_held: Callable[[], tuple[str, float] | None] | None = None,
         frame_ready: Callable[[Frame], bool] | None = None,
+        hints_fn: Callable[[Frame, str], list[str]] | None = None,
+        goal_done_fn: Callable[[], str | None] | None = None,
+        refuse_fn: Callable[[Command, Frame], str | None] | None = None,
+        is_field_fn: Callable[[float, float], bool] | None = None,
     ):
         self.provider = provider
         # (reason, brain time the hold was reported) while the client holds
@@ -399,6 +417,10 @@ class Brain:
         self.frames_held = frames_held
         self._verify_held: str | None = None  # why the last done check was not judged
         self.frame_ready = frame_ready
+        self.hints_fn = hints_fn
+        self.goal_done_fn = goal_done_fn
+        self.refuse_fn = refuse_fn  # why a command may not run for this task, or None
+        self.is_field_fn = is_field_fn  # a click there only focuses a text box
         # Reads and activates the frontmost app (act/focus.py); the CLI sets
         # it in live mode. None: keyboard lines are never refocused.
         self.front_app = front_app
@@ -507,11 +529,14 @@ class Brain:
         self._turn_actions: list[str] = []
         self._prev_actions: list[str] = []
         self._repeat_streak = 0
+        self._refused_streak = 0  # turns in a row that ran nothing because every line was refused
         self.replans_skipped = 0  # stale-plan checks the element table answered without a frame upload
         # Areas (changed_rect) that changed on their own during this task, not
         # right after an action: a video, a ticker, an animated ad.
         self._changing_areas: list[list[int]] = []
         self._repeat_blocked: list[str] = []  # display lines for the stuck result
+        self._last_click_changed: tuple[float, float] | None = None
+        self._turn_click_pt: tuple[float, float] | None = None
 
     # ------------------------------------------------------------------ utils
     def _log(self, type_: str, **fields) -> None:
@@ -583,7 +608,8 @@ class Brain:
         try:
             # asyncio.timeout, not wait_for: on Python 3.11 wait_for drops a
             # cancel that lands as the answer arrives (tests/test_no_wait_for.py).
-            async with asyncio.timeout(8.0):
+            checking_result = len(questions) == 1 and questions[0].name == "step_done"
+            async with asyncio.timeout(self.cfg.verification_timeout_s if checking_result else 8.0):
                 answers = await self.decider.decide(questions, text=text, images=list(images))
         except Exception as exc:
             self.print(f"decide {','.join(q.name for q in questions)} failed: {type(exc).__name__}: {str(exc)[:120]}")
@@ -1495,6 +1521,12 @@ class Brain:
                 self._opened = None
             else:
                 self._opened = res.opened_app or cmd.args["text"]
+            if self.cfg.background and res.opened_kind == "app":
+                # Background never brings an app forward, so the next
+                # screenshot still shows the old app in front. Without this a
+                # model opened the app again and again ("switch to safari"
+                # repeated for 23 s, public benchmark).
+                self.feedback.append(BACKGROUND_OPENED.format(line=cmd.as_written))
         if res.error:
             timing.extra["error"] = res.error
             self._not_run(cmd)
@@ -1738,6 +1770,8 @@ class Brain:
                 f"Zooms from the previous turn use pixel bounds (left, top, right, bottom). {zooms}."
             )
         cursor_px = self._cursor_px(frame)
+        dynamic_hints = await asyncio.to_thread(self.hints_fn, frame, self.space) if self.hints_fn else []
+        all_hints = [*self.hints, *dynamic_hints]
         a = self.tasks.get(self.note_task_id) if self.note_task_id is not None else self.tasks.active()
         parts = dict(
             task=self.task,
@@ -1751,7 +1785,7 @@ class Brain:
             notes=self.tasks.notes(a.id) if a and a.status != "done" else [],  # notes(None) includes every task
             transcript=self.transcript,
             cursor_px=cursor_px,
-            hints=self.hints,
+            hints=all_hints,
             dry_run=self.cfg.dry_run,
             space=self.space,
             elements=table.lines(self.space) if table else None,
@@ -1762,7 +1796,7 @@ class Brain:
         context = build_context(**parts)
         # Private hints (the user's memory) and per-app notes reach the model but never the run log.
         logged = build_context(
-            **{**parts, "hints": [h for h in self.hints if h not in self.private_hints], "app_notes": None}
+            **{**parts, "hints": [h for h in all_hints if h not in self.private_hints], "app_notes": None}
         )
         self.feedback = []
         images = list(frames) + self.extra_images
@@ -1828,6 +1862,8 @@ class Brain:
         text_parts: list[str] = []
 
         done_queued = False
+        clicked_paused = False
+        paused_extra = False
         cut = ""
         # A rejected line stops the rest of its reply: the lines after it were
         # written on the assumption that it ran (`type #7 "..."` refused, then
@@ -1835,9 +1871,10 @@ class Brain:
         # skipped like lines after `done`; the turn goes on.
         rejected = False
         skipped: list[str] = []
+        mouse_first = os.environ.get("SKYFALL_MOUSE_FIRST") == "1" and not self.cfg.guide
 
         def handle(parsed: list, now: float, ls: float | None) -> None:
-            nonlocal n_cmds, done_queued, rejected
+            nonlocal n_cmds, done_queued, rejected, clicked_paused, paused_extra
             pt = getattr(self.provider, "timing", None)
             headers_t = _mono_to_session(self.clock, getattr(pt, "headers_at", None))
             for p in parsed:
@@ -1845,6 +1882,11 @@ class Brain:
                     # `done` ends the turn: lines the model wrote after it never run.
                     self.print(f"ignored after done: {p.raw}")
                     self._log("after_done", turn=turn, raw=p.raw)
+                    continue
+                if clicked_paused:
+                    paused_extra = True
+                    self.print(f"paused after click to verify screen: {p.raw}")
+                    self._log("after_click_pause", turn=turn, raw=p.raw)
                     continue
                 if rejected:
                     self.print(f"skipped after a rejected line: {p.raw}")
@@ -1855,6 +1897,34 @@ class Brain:
                     self.print(f"rejected: {p.raw!r} ({p.reason})")
                     self.feedback.append(f"rejected {p.raw!r}: {p.reason}")
                     self._log("rejected", raw=p.raw, reason=p.reason)
+                    rejected = True
+                    continue
+                if (
+                    mouse_first
+                    and p.verb in ("click", "double")
+                    and self._last_click_changed is not None
+                    and max(
+                        abs(p.args["x"] - self._last_click_changed[0]),
+                        abs(p.args["y"] - self._last_click_changed[1]),
+                    )
+                    <= 30
+                ):
+                    self._last_click_changed = None
+                    self.print(f"skipped duplicate click: {p.raw}")
+                    self.feedback.append(
+                        f"Skipped duplicate click {p.raw}: your previous click at that spot already ran. "
+                        "Look at the updated screen — if a Save/confirm dialog appeared, leave it for the user "
+                        "and say so; if the target opened, do the next step or write done."
+                    )
+                    self._log("duplicate_click_skipped", turn=turn, raw=p.raw)
+                    rejected = True
+                    continue
+                if self.refuse_fn is not None and (why := self.refuse_fn(p, frame)):
+                    if not n_cmds:
+                        self._refused_turn = True
+                    self.print(f"refused: {p.raw} ({why})")
+                    self.feedback.append(f"Refused {p.raw}: {why}.")
+                    self._log("window_guard", turn=turn, raw=p.raw, reason=why)
                     rejected = True
                     continue
                 n_cmds += 1
@@ -1875,6 +1945,10 @@ class Brain:
                 assessment = asyncio.create_task(self.gate.assess(p, frame, context, **plan))
                 assessments.append(assessment)
                 queue.put_nowait((p, t, assessment, plan))
+                if mouse_first and p.verb in ("click", "double"):
+                    self._turn_click_pt = (p.args["x"], p.args["y"])
+                    # Typing into the box just clicked is one action; anything else waits for a new look.
+                    clicked_paused = not (self.is_field_fn is not None and self.is_field_fn(*self._turn_click_pt))
                 if p.verb == "done":
                     done_queued = True
 
@@ -1975,6 +2049,11 @@ class Brain:
             reordered_chunks=guard.reordered,
             restarts=guard.restarts,
         )
+        if paused_extra:
+            self.feedback.append(
+                "Executed one click and paused to check the updated screen first. "
+                "Verify what opened and send the next step."
+            )
         if skipped:
             shown = "; ".join(repr(raw[:80]) for raw in skipped[:5]) + ("; ..." if len(skipped) > 5 else "")
             self.feedback.append(
@@ -2011,10 +2090,25 @@ class Brain:
         progress, not stuck."""
         acts = self._turn_actions
         if not acts:
+            # A refused line is never recorded as an action, so a planner that
+            # keeps writing one (`press win+r` in Background mode) used to burn
+            # every turn and end as max_turns with nothing sent (public #1226).
+            if self._refused_turn and not self.cfg.guide:
+                self._refused_streak += 1
+                if self._refused_streak >= REFUSED_TURNS_LIMIT:
+                    result.status = "stuck"
+                    result.error = f"{REFUSED_STUCK} in {self._refused_streak} turns in a row, so nothing ran"
+                    return True
             return False  # a turn without actions (say, wait) neither repeats nor resets
+        self._refused_streak = 0
         # Counted, not timed: a changed frame pushed during the turn can carry
         # the same clock reading as the turn's start where the clock is coarse.
         moved = changes0 is not None and getattr(self.ring, "changes", changes0) > changes0
+        if moved and self._turn_click_pt is not None:
+            self._last_click_changed = self._turn_click_pt
+        elif acts:
+            self._last_click_changed = None
+        self._turn_click_pt = None
         if acts == self._prev_actions and not moved:
             self._repeat_streak += 1
         else:
@@ -2154,6 +2248,23 @@ class Brain:
             self._last_mutating_cmd = None
         return no_change
 
+    async def screen_moved(self) -> bool | None:
+        """After the last action line that ran: True when a changed frame
+        shows it (or one was counted since), False when newer frames came and
+        none changed, None when no newer frame came at all (cannot tell).
+        Waits at most app_response_timeout_s. Used where nothing else checks
+        the screen afterwards: an instant scroll (public benchmark, "scroll
+        down" reported done while the page stayed still)."""
+        if self._last_dispatch_t is None or self._seq_at_mutation is None:
+            return None
+        changed = await self.ring.wait_change_after(
+            self._last_dispatch_t, self.cfg.app_response_timeout_s, client_t=self._last_dispatch_client_t
+        )
+        if changed is not None or self._moved_since_mutation(self._last_posted_client_t):
+            return True
+        newest = self.ring.newest()
+        return False if newest is not None and newest.seq > self._seq_at_mutation else None
+
     def _moved_since_mutation(self, client_t: float | None) -> bool:
         """The ring counted a changed frame since the last click or Return.
         Counted, not timed: a coarse clock (Windows) can stamp the frame that
@@ -2242,10 +2353,20 @@ class Brain:
             return None
         if self._app_check():
             return 0.0
+        hints_text = ""
+        if self.hints_fn:
+            try:
+                h = await asyncio.to_thread(self.hints_fn, frame, self.space)
+                if h:
+                    hints_text = "\n" + h[0]
+            except Exception:
+                pass
         answers = await self._decide(
             [dq.step_done()],
-            text=f"Task: {self.task}\nExpected effect: everything the task asks for is complete."
-            + await self._app_state(frame),
+            text=f"Task: {self.task}\nExpected effect: every requested outcome is visibly complete. "
+            "A selected tool, open menu, or prepared field is only an intermediate step if the task asks for more."
+            + await self._app_state(frame)
+            + hints_text,
             images=[frame],
         )
         if not answers or answers[0].probability is None:
@@ -2268,9 +2389,20 @@ class Brain:
         frame = self.ring.newest()
         if frame is None:
             return None
+        hints_text = ""
+        if self.hints_fn:
+            try:
+                h = await asyncio.to_thread(self.hints_fn, frame, self.space)
+                if h:
+                    hints_text = "\n" + h[0]
+            except Exception:
+                pass
         answers = await self._decide(
             [dq.step_done()],
-            text=f"Task: {self.task}\nExpected effect: {summary}" + await self._app_state(frame),
+            text=f"Task: {self.task}\nExpected effect: every requested outcome is visibly complete. "
+            f"The planner reports: {summary}. Verify the whole task against the latest screenshot, "
+            "including any requested action after selecting a tool or opening a menu."
+            + await self._app_state(frame) + hints_text,
             images=[frame],
         )
         if not answers or answers[0].probability is None:
@@ -2351,6 +2483,7 @@ class Brain:
                 self._turn_mutated
                 and not self._refused_turn  # let the planner act on the refusal before judging completion
                 and not self._stroke_capped  # a drawing cut at the stroke limit is not finished
+                and self.goal_done_fn is None  # deterministic target check already ran after _settle()
                 and self.cfg.early_done_threshold is not None
                 and self.decider is not None
                 and not self.cfg.dry_run
@@ -2484,6 +2617,11 @@ class Brain:
                     break
                 p = await self._verify_done(summary) if self.cfg.verify_done else None
                 result.verified_p = p
+                if (not self.cfg.dry_run and p is not None and self.cfg.uncertain_from is not None
+                        and self.cfg.uncertain_from <= p < self.cfg.done_threshold):
+                    result.status, result.summary = "unverified", summary
+                    result.error = "The screen check was inconclusive. No action was repeated."
+                    break
                 if self.cfg.verify_done and not self.cfg.dry_run and p is None:
                     # The action may have succeeded. A missing verdict is no reason to repeat it.
                     result.status, result.summary = "unverified", summary
@@ -2518,6 +2656,12 @@ class Brain:
                 break
             # Let the screen react before the next observation.
             await self._settle()
+            if self.goal_done_fn is not None:
+                done_msg = self.goal_done_fn()
+                if done_msg:
+                    self._log("goal_done", turn=turn, summary=done_msg)
+                    result.status, result.summary, result.verified_p = "done", done_msg, 1.0
+                    break
             if self._after_repeat(changes0, result):
                 break
         result.turns = turn

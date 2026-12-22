@@ -30,3 +30,37 @@ def test_mss_reads_raw_pixels_without_retaining_the_capture_buffer(monkeypatch, 
     raw[:] = bytes(len(raw))  # A later grab can overwrite the buffer.
     assert image.mode == "RGB" and image.size == expected.size
     assert image.tobytes() == expected.tobytes()
+from contextlib import contextmanager
+
+
+def test_windows_session_reuses_recovers_and_closes(monkeypatch):
+    events = []
+    raw = bytearray(4)
+    display = DisplayGeometry(1, 0, 0, 1, 1, scale=1)
+
+    def grab(region):
+        if raw[0] == 99:
+            raise RuntimeError("failed")
+        return ScreenShot.from_size(raw, 1, 1)
+
+    @contextmanager
+    def factory():
+        events.append("open")
+        try:
+            yield SimpleNamespace(grab=grab)
+        finally:
+            events.append("close")
+
+    monkeypatch.setattr(mss, "MSS", factory)
+    backend = MSSBackend()
+    with backend.capture_session():
+        for i in range(60):
+            raw[0] = i
+            assert backend.grab(display, 1).getpixel((0, 0)) == (0, 0, i)
+        assert events == ["open"]
+        raw[0] = 99
+        with pytest.raises(RuntimeError):
+            backend.grab(display, 1)
+        raw[0] = 1
+        backend.grab(display, 1)
+    assert events == ["open", "close"] * 2

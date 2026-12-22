@@ -81,6 +81,10 @@ class OpenAICompatibleProvider:
             p.update(OLLAMA_THINK_OFF)
         elif self.reasoning_effort:
             p["reasoning_effort"] = self.reasoning_effort
+        if self.vendor == "nvidia" and self.model.startswith("nvidia/nemotron"):
+            p["chat_template_kwargs"] = {"enable_thinking": False}
+        elif self.vendor == "nvidia":
+            p.pop("reasoning_effort", None)
         return p
 
     async def stream(
@@ -135,11 +139,12 @@ def create(model: str, config, vendor: str = "openai-compatible") -> OpenAICompa
     key_vendor = vendor if vendor in config.key_envs else "openai-compatible"
     base_url = config.base_url(vendor)
     think_off = is_ollama(vendor, base_url) and not config.ollama_think(model)
+    reasoning_effort = config.reasoning_effort or ("none" if vendor == "nvidia" else "")
     return OpenAICompatibleProvider(
         model,
         config.api_key(key_vendor),
         base_url,
         vendor=vendor,
         think_off=think_off,
-        reasoning_effort=config.reasoning_effort,
+        reasoning_effort=reasoning_effort,
     )

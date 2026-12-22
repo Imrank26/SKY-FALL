@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 
 from ..commands import MAX_STROKE_POINTS, MAX_STROKES_PER_TURN
@@ -35,7 +36,7 @@ _WINDOWS_SHORTCUTS = """- Press win to open Start, ctrl+l for the browser addres
 - On this computer ctrl is the shortcut key. win (also called cmd) is the Windows key: press it alone, never in a shortcut.
 - Use app menus by keyboard, never by clicking the menu bar: press the item's shortcut (ctrl+o, ctrl+s), or press alt to reach the menu bar, then the arrow keys and return.
 - Use ctrl+c and ctrl+v for the clipboard. press del removes the next character, press backspace the previous one.
-- In type "...", write each backslash of a path twice: type "C:\\\\Users\\\\me\\\\new.txt". A single \\n is a new line and \\t a tab.
+- In type "...", write each backslash of a path twice: type "C:\\\\Temp\\\\new.txt". A single \\n is a new line and \\t a tab.
 - Shift+Delete deletes files permanently and asks for confirmation. Never use destructive cmd or PowerShell commands."""
 _LINUX_SHORTCUTS = """- Press win (the Super key) to open the app search, ctrl+l for the browser address bar, ctrl+t for a new tab and alt+tab to switch apps.
 - On this computer ctrl is the shortcut key. win (also called cmd) is the Super key: press it alone, never in a shortcut.
@@ -88,7 +89,7 @@ Language: the user speaks {name}. Read the task and what they say in {name}. Com
 # an example here and never drawn without the user's explicit confirmation.
 # The stroke limits are enforced in the brain (commands.MAX_STROKES_PER_TURN,
 # MAX_STROKE_POINTS); the prompt only tells the model about them.
-DRAW_IN_APP = f"""- You can draw. To draw in an app (a canvas, paint program, whiteboard or diagram), use the mouse: pick the app's pen, brush or shape tool if it has one, then drag X1 Y1 X2 Y2 for each straight stroke; for a curve or a freehand shape write hold mouse left, then move X Y along the path (one point per line, close enough together to follow the shape), then release mouse. A drawing may take more than 6 lines in one turn, but at most {MAX_STROKES_PER_TURN} strokes and {MAX_STROKE_POINTS} move points in one stroke: lines past that are skipped, so finish a bigger drawing next turn. Never reply that you cannot draw.
+DRAW_IN_APP = f"""- You can draw. To draw in an app (a canvas, paint program, whiteboard or diagram), use the mouse: pick the app's pen, brush or shape tool if it has one, then drag X1 Y1 X2 Y2 for each straight stroke; for a curve or a freehand shape write hold mouse left, then move X Y along the path (one point per line, close enough together to follow the shape), then release mouse. In Windows Paint the circle tool is named Oval: select Oval, then drag between two points on the canvas with equal horizontal and vertical distances for a circle. After any shape tool is selected, the task is still incomplete until the requested shape appears on the canvas. Check the resulting screen. A drawing may take more than 6 lines in one turn, but at most {MAX_STROKES_PER_TURN} strokes and {MAX_STROKE_POINTS} move points in one stroke: lines past that are skipped, so finish a bigger drawing next turn. Never reply that you cannot draw.
 - Never draw a signature or initials, in a signature box or anywhere else: that signs for the user. Do it only after the user explicitly confirms they want you to sign for them; until then, ask with say "..." and stop."""
 
 
@@ -141,8 +142,9 @@ OPEN_COMMAND_LINE = (
 BACKGROUND_HINT = (
     "Mode: background. You act inside app windows while the user keeps their own pointer and keyboard focus. "
     "Keys go to the app you last opened or clicked in, so system-wide shortcuts (Spotlight, the app switcher, "
-    'Mission Control) do nothing: open or switch apps with open "Name", and click inside a window before '
-    "typing or pressing keys there."
+    'Mission Control) do nothing: open an app with open "Name", and click inside a window before typing or '
+    "pressing keys there. An app you open stays behind the window in front in this mode (it never comes to "
+    "the front), and keys go to it all the same: never open it again to bring it forward."
 )
 
 GRID_NOTE = "coordinates are on a 0-1000 grid over the attached screenshot: 0 0 is top-left, 1000 1000 bottom-right"
@@ -363,6 +365,26 @@ def build_context(
         lines.append("Feedback: " + " | ".join(feedback[-6:]))
     for h in hints or []:
         lines.append(h)
+    if not guide and os.environ.get("SKYFALL_MOUSE_FIRST") == "1":
+        lines.append(
+            "Mouse-first rule: visibly use the mouse pointer (move X Y, click X Y, double X Y) to click "
+            "buttons, taskbar icons, Start/Search, desktop icons, browser address bars, tabs, menus, and window "
+            "controls to open or switch things. Whenever 'Taskbar buttons' or 'Active window UI controls' lists a "
+            "matching target at X Y, click those exact X Y coordinates instead of guessing. If an app you need to "
+            "open is not visible on screen and the taskbar is hidden or does not show it, NEVER say you cannot see it — "
+            "either move 500 999 to reveal the auto-hidden taskbar, or press win (or click Search/Start), type the app "
+            "name, and press return or click the result. If Windows Search is already open, immediately type the app "
+            "name and press return. If a 'Save changes' or other confirmation popup appears, never click 'Don't save', "
+            "'Discard', 'Delete' or 'Yes' unless the task asks for exactly that: ask the user which they want with one "
+            "say line and stop. When a detail you need is missing, ask the same way instead of guessing. Write done "
+            "with a summary that tells the user the specific result, such as the answer found or what is now open. Never claim what the screen does not show. If asked to close or minimize one window "
+            "('this window' or an app name), act ONLY on that target window and write done the moment it closes or "
+            "minimizes — NEVER close or minimize other windows afterward. Do ONE click per turn so you see the updated "
+            "screenshot before continuing. If what you need is not visible, it is usually further down: scroll with the "
+            "pointer over the page (scroll 500 600 0 600), look again, and repeat up to five times before trying anything "
+            "else. When search results are already showing, never click the search box again: click the title of the "
+            "result that fits. To play a song or video, open a result and check that the player page is showing. The exception is a text box: click it, then type and press return in the same turn."
+        )
     if guide:
         lines.append(
             "Mode: guide. Nothing you write is executed in the app: answer, point and draw, then stop. "

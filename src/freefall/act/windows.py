@@ -7,6 +7,7 @@ tell agent input from real user input, like kCGEventSourceUserData on macOS.
 from __future__ import annotations
 
 import ctypes
+import os
 import time
 from ctypes import wintypes
 
@@ -237,6 +238,17 @@ class WindowsBackend:
             # Mouse down/up and scroll act at the cursor: position it first when
             # the event carries coordinates, matching QuartzBackend's placement.
             if e.x is not None and e.y is not None:
+                if e.kind == "mouse_move" and os.environ.get("SKYFALL_GLIDE") == "1" and hasattr(self._user32, "GetCursorPos"):
+                    pt = wintypes.POINT()
+                    if self._user32.GetCursorPos(ctypes.byref(pt)) and max(abs(e.x - pt.x), abs(e.y - pt.y)) > 10:
+                        # Slow enough for the user to see where it is going before anything happens.
+                        steps = max(6, min(26, round(max(abs(e.x - pt.x), abs(e.y - pt.y)) / 35)))
+                        for i in range(1, steps):
+                            t = (i / steps) ** 2 * (3 - 2 * i / steps)
+                            gx = pt.x + (e.x - pt.x) * t
+                            gy = pt.y + (e.y - pt.y) * t
+                            self._dispatch(self._move_inputs(gx, gy))
+                            time.sleep(0.008)
                 inputs += self._move_inputs(e.x, e.y)
             if e.kind == "mouse_down":
                 if e.button not in BUTTON_DOWN:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import sys
 import time
 from typing import Callable
 
@@ -81,6 +82,15 @@ class Capturer:
         return frame
 
     def _run(self) -> None:
+        from .backends import MSSBackend
+
+        if sys.platform == "win32" and isinstance(self.backend, MSSBackend):
+            with self.backend.capture_session():
+                self._capture_loop()
+        else:
+            self._capture_loop()
+
+    def _capture_loop(self) -> None:
         period = 1.0 / max(self.fps, 0.1)
         while not self._stop.is_set():
             start = time.monotonic()

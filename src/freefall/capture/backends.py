@@ -11,6 +11,7 @@ from __future__ import annotations
 import sys
 import threading
 import time
+from contextlib import ExitStack, contextmanager
 
 from PIL import Image
 
@@ -116,9 +117,19 @@ class MSSBackend:
     def __init__(self) -> None:
         import mss
 
-        # mss objects are thread-affine on Windows (capture runs on the
-        # Capturer thread), so create one per grab instead of sharing it.
         self._mss = mss.MSS
+        self._worker = threading.local()
+
+    @contextmanager
+    def capture_session(self):
+        # Keep GDI resources on the worker that created them. Open lazily
+        # so initialization failures still go through the capture retry loop.
+        with ExitStack() as stack:
+            self._worker.stack = stack
+            try:
+                yield
+            finally:
+                self._worker.__dict__.clear()
 
     def grab(self, display: DisplayGeometry, max_edge: int) -> Image.Image:
         region = {
@@ -127,8 +138,19 @@ class MSSBackend:
             "width": int(display.width_pt),
             "height": int(display.height_pt),
         }
-        with self._mss() as sct:
-            shot = sct.grab(region)
+        worker = self._worker
+        if hasattr(worker, "stack"):
+            if not hasattr(worker, "handle"):
+                worker.handle = worker.stack.enter_context(self._mss())
+            try:
+                shot = worker.handle.grab(region)
+            except Exception:
+                del worker.handle
+                worker.stack.close()
+                raise
+        else:
+            with self._mss() as sct:
+                shot = sct.grab(region)
         # ScreenShot.bgra copies the whole buffer. Pillow can read raw directly
         # and still give us an independent RGB image.
         pixels = getattr(shot, "raw", None)

@@ -44,7 +44,14 @@ def _rows(raw):
     try:
         rows = json.loads(raw)["answers"]
     except (ValueError, TypeError, KeyError, RecursionError):
-        raise ValueError("Decision reply is not a JSON answers object") from None
+        start, end = raw.find("{"), raw.rfind("}")
+        if start != -1 and end > start:
+            try:
+                rows = json.loads(raw[start : end + 1])["answers"]
+            except (ValueError, TypeError, KeyError, RecursionError):
+                raise ValueError("Decision reply is not a JSON answers object") from None
+        else:
+            raise ValueError("Decision reply is not a JSON answers object") from None
     if not isinstance(rows, list):
         raise ValueError("Decision answers must be a list")
     return rows

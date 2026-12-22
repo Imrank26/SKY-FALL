@@ -83,5 +83,21 @@ async def list_models(base_url: str = "https://openrouter.ai/api/v1") -> list[di
     return resp.json().get("data", [])
 
 
+def hybrid(model: str, key: str | None):
+    from .groq import GroqProvider, ROUTER_URL
+    provider = GroqProvider(None)
+    provider.cloud = OpenRouterProvider(model, key, ROUTER_URL)
+    provider.offline = not key
+    provider.name = provider.cloud.name
+    provider.vendor = "openrouter"
+    provider.model = model
+    provider.coordinate_space = provider.cloud.coordinate_space
+    provider.base_url = ROUTER_URL
+    return provider
+
+
 def create(model: str, config) -> OpenRouterProvider:
-    return OpenRouterProvider(model, config.api_key("openrouter"), config.base_url("openrouter"))
+    key = config.api_key("openrouter")
+    if config.api_key_source("openrouter") == "SKYFALL_ROUTER_KEY":
+        return hybrid(model, key)
+    return OpenRouterProvider(model, key, config.base_url("openrouter"))
